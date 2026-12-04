@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Nexa Voice Bridge v5.1</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
+    body { background: radial-gradient(circle at top, #1f2235 0%, #121420 100%); color: #f3f6ff; height: 100vh; display: flex; align-items: center; justify-content: center; padding: 12px; overflow: hidden; user-select: none; }
+    .card { width: 100%; max-width: 342px; background: rgba(26, 29, 44, 0.92); border: 1px solid rgba(178, 232, 255, 0.25); border-radius: 22px; padding: 14px 16px; text-align: center; }
+    .orb-wrap { display: flex; justify-content: center; margin-bottom: 7px; }
+    .orb { width: 38px; height: 38px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #f0feff, #9be8f5 58%, #68c5e8 100%); transition: transform 0.12s ease; }
+    .orb.listening { background: radial-gradient(circle at 35% 30%, #f0fff6, #8ef0c0 58%, #52c997 100%); }
+    .orb.disconnected { background: radial-gradient(circle at 35% 30%, #ffe4e6, #fda4af 58%, #e11d48 100%); }
+    h2 { font-size: 13px; font-weight: 700; color: #dbeafe; }
+    .status { font-size: 11px; color: #a5f3fc; margin-top: 2px; min-height: 15px; }
+    .transcript { margin-top: 8px; padding: 8px 10px; min-height: 46px; max-height: 68px; overflow-y: auto; background: rgba(15, 18, 28, 0.80); border-radius: 12px; font-size: 12px; color: #f8fafc; border: 1px solid rgba(165, 243, 252, 0.18); line-height: 1.38; }
+    .meters { display: flex; gap: 6px; margin-top: 7px; align-items: center; }
+    .meter-lbl { font-size: 9.5px; color: #94a3b8; width: 34px; text-align: left; }
+    .bar-wrap { flex: 1; height: 5px; background: rgba(255,255,255,0.08); border-radius: 4px; overflow: hidden; }
+    .bar-mic { height: 100%; width: 0%; background: linear-gradient(90deg, #8ef0c0, #7dd3fc); }
+    .bar-sil { height: 100%; width: 0%; background: linear-gradient(90deg, #c4b5fd, #f9a8d4); }
+    .row { display: flex; gap: 7px; margin-top: 10px; justify-content: center; }
+    button { background: linear-gradient(135deg, #7dd3fc, #a5b4fc); color: #0f172a; border: none; border-radius: 12px; padding: 6px 12px; font-size: 11.5px; font-weight: 700; cursor: pointer; }
+    button.sec { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; font-weight: 600; }
+    .hint { font-size: 10px; color: #7c859e; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="orb-wrap"><div id="orb" class="orb disconnected"></div></div>
+    <h2>Nexa Voice Bridge v5.1</h2>
+    <div id="status" class="status">Connecting...</div>
+    <div id="transcript" class="transcript">Stealth background service...</div>
+    <div class="meters"><span class="meter-lbl">Voice</span><div class="bar-wrap"><div id="barMic" class="bar-mic"></div></div></div>
+    <div class="meters"><span class="meter-lbl">Pause</span><div class="bar-wrap"><div id="barSil" class="bar-sil"></div></div></div>
+    <div class="row">
+      <button id="btnListen">Test Mic</button>
+      <button id="btnOneBreath" class="sec">One-Breath: OFF</button>
+    </div>
+    <div class="hint">Hidden background process • Instant connect</div>
+  </div>
+  <script>
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const orb = document.getElementById('orb'), statusEl = document.getElementById('status'), transEl = document.getElementById('transcript');
+    const barMic = document.getElementById('barMic'), barSil = document.getElementById('barSil'), btnListen = document.getElementById('btnListen'), btnOneBreath = document.getElementById('btnOneBreath');
+    let ws = null, rec = null, recGen = 0, mode = 'idle', oneBreathEnabled = false, activeLang = 'en-US', silenceMs = 1800, reconnectDelay = 150;
+    let committedText = '', sessionFinal = '', sessionInterim = '', committing = false, commandStartTs = 0, lastSpeechActiveTs = 0, lastTextChangeTs = 0, lastCleanedText = '';
+    let audioCtx = null, analyser = null, micStream = null, micData = null, micNoiseFloor = 0.010, micVoiceActive = false;
+
+    const WAKE_START_RE = /^(?:(?:hey|hi|ok|okay|yo|hello|a|ay|ey)\s+)?(?:nexa|neksa|necksa|nexta|nessa|naxa|nixa|nesa|nex|neks|nexus|nectar|alexa)[,.\s!?]*/i;
+    const BARE_WAKE_RE = /^(?:(?:hey|hi|ok|okay|yo|hello|ay|ey)\s*)?(?:nexa|neksa|necksa|nexta|nessa|naxa|nixa|nesa|nex|neks|nexus|nectar|alexa)[,.\s!?]*$/i;
+    const ONE_BREATH_WAKE_RE = /\b(?:hey|hi|okay|ay|ey)\s+(?:nexa|neksa|necksa|nexta|nessa|naxa|nixa|nesa|alexa)\b/i;
+    const CONNECTOR_END_RE = /\b(?:and|or|but|so|to|for|of|in|on|at|with|that|the|a|an|my|this|is|are|um|uh|like|please|can|could|just|about|into|from|click|open|type|write|search|create|run|set|volume)\s*$/i;
+
+    async function ensureMicAnalyser() {
+      if (analyser) { if (audioCtx && audioCtx.state === 'suspended') { try { await audioCtx.resume(); } catch (e) {} } return true; }
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = audioCtx.createMediaStreamSource(micStream);
+        analyser = audioCtx.createAnalyser(); analyser.fftSize = 512; micData = new Float32Array(analyser.fftSize); src.connect(analyser);
+        return true;
+      } catch (e) { return false; }
+    }
+    function sampleMicRMS() { if (!analyser || !micData) return 0; analyser.getFloatTimeDomainData(micData); let s = 0; for (let i = 0; i < micData.length; i++) s += micData[i] * micData[i]; return Math.sqrt(s / micData.length); }
+    function stripWakePrefix(text) { let s = (text || '').trim(); if (!s || BARE_WAKE_RE.test(s)) return ''; s = s.replace(WAKE_START_RE, '').trim(); return BARE_WAKE_RE.test(s) ? '' : s; }
+    function getCombinedRaw() { return [committedText, sessionFinal, sessionInterim].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim(); }
+    function setUI(state, text) { statusEl.textContent = text; orb.className = 'orb' + (state === 'listening' ? ' listening' : state === 'disconnected' ? ' disconnected' : ''); }
+    function sendWS(obj) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); }
+
+    function onGuardTick() {
+      const now = performance.now(), rms = sampleMicRMS(), thresh = Math.max(0.012, micNoiseFloor * 2.1);
+      if (rms > thresh) { micVoiceActive = true; if (mode === 'command') lastSpeechActiveTs = now; }
+      else { micVoiceActive = false; micNoiseFloor = micNoiseFloor * 0.97 + rms * 0.03; }
+      barMic.style.width = Math.min(100, Math.round((rms / 0.14) * 100)) + '%';
+      if (mode !== 'command' || committing) { barSil.style.width = '0%'; return; }
+      const cleaned = stripWakePrefix(getCombinedRaw());
+      if (!cleaned) { barSil.style.width = '0%'; if (now - commandStartTs > 7500 && !micVoiceActive) commitCurrentUtterance(); return; }
+      if (micVoiceActive) { barSil.style.width = '0%'; return; }
+      const silentElapsed = now - Math.max(lastSpeechActiveTs, lastTextChangeTs);
+      const targetMs = Math.max(1000, silenceMs + (CONNECTOR_END_RE.test(cleaned) ? 700 : 0));
+      barSil.style.width = Math.min(100, (silentElapsed / targetMs) * 100) + '%';
+      if (silentElapsed >= targetMs) commitCurrentUtterance();
+    }
+    try { const w = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(1), 40);'], { type: 'application/javascript' }))); w.onmessage = onGuardTick; } catch (e) { setInterval(onGuardTick, 40); }
+
+    function commitCurrentUtterance() {
+      if (mode !== 'command' || committing) return;
+      committing = true; barSil.style.width = '100%';
+      setTimeout(() => {
+        const finalClean = stripWakePrefix(getCombinedRaw());
+        committedText = ''; sessionFinal = ''; sessionInterim = ''; lastCleanedText = ''; barSil.style.width = '0%';
+        const oldR = rec; recGen++; mode = oneBreathEnabled ? 'one_breath' : 'idle';
+        if (oldR) { try { oldR.stop(); } catch (e) {} }
+        if (finalClean) { transEl.textContent = 'Sent: ' + finalClean; sendWS({ type: 'final', text: finalClean }); }
+        else { sendWS({ type: 'stt_ended', reason: 'silence' }); }
+        setUI('ready', oneBreathEnabled ? 'One-Breath Ready' : 'Background Ready'); committing = false;
+        if (oneBreathEnabled) setTimeout(() => { if (mode === 'one_breath') launchRecognition('one_breath'); }, 180);
+      }, 220);
+    }
+
+    async function launchRecognition(targetMode) {
+      if (!SpeechRec) { sendWS({type: "error", error: "Browser speech recognition is unavailable."}); return; }
+      await ensureMicAnalyser();
+      const oldRec = rec, myGen = ++recGen; if (oldRec) { try { oldRec.abort(); } catch (e) {} }
+      mode = targetMode; committing = false; sessionFinal = ''; sessionInterim = '';
+      if (targetMode === 'command') { committedText = ''; lastCleanedText = ''; commandStartTs = performance.now(); lastSpeechActiveTs = commandStartTs; lastTextChangeTs = commandStartTs; }
+      const r = new SpeechRec(); r.lang = activeLang; r.interimResults = true; r.maxAlternatives = 1; r.continuous = true; rec = r;
+      r.onstart = () => { if (myGen !== recGen) return; if (mode === 'command') { setUI('listening', 'Listening...'); sendWS({ type: 'stt_started' }); } else if (mode === 'one_breath') setUI('ready', 'One-Breath Active'); };
+      r.onresult = (event) => {
+        if (myGen !== recGen) return;
+        let finals = '', interims = '';
+        for (let i = 0; i < event.results.length; i++) { const p = event.results[i][0].transcript; if (event.results[i].isFinal) finals += p + ' '; else interims += p; }
+        sessionFinal = finals.trim(); sessionInterim = interims.trim();
+        if (mode === 'one_breath') {
+          const full = (sessionFinal + ' ' + sessionInterim).trim(), m = full.match(ONE_BREATH_WAKE_RE);
+          if (m) {
+            const after = full.slice(m.index + m[0].length).replace(/^[,.\s!?]+/, '').trim();
+            mode = 'command'; committing = false; committedText = after; sessionFinal = ''; sessionInterim = ''; lastCleanedText = after;
+            commandStartTs = performance.now(); lastSpeechActiveTs = commandStartTs; lastTextChangeTs = commandStartTs;
+            setUI('listening', 'Listening...'); sendWS({ type: 'one_breath_wake', text: after });
+            if (after) { transEl.textContent = after; sendWS({ type: 'interim', text: after }); }
+          }
+          return;
+        }
+        if (mode !== 'command' || committing) return;
+        const cleaned = stripWakePrefix(getCombinedRaw()); if (!cleaned) return;
+        if (cleaned !== lastCleanedText) { lastCleanedText = cleaned; lastTextChangeTs = performance.now(); transEl.textContent = cleaned; sendWS({ type: 'interim', text: cleaned }); }
+      };
+      r.onerror = (ev) => { if (myGen !== recGen) return; if (['network','audio-capture','language-not-supported'].includes(ev.error)) { ++recGen; mode = 'idle'; setUI('disconnected', 'Speech error: ' + ev.error); sendWS({type:'error', error:'Browser speech failed: ' + ev.error}); return; } if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') { mode = 'idle'; setUI('disconnected', 'Click Test Mic once to allow!'); sendWS({ type: 'error', error: 'mic_permission_denied' }); } };
+      r.onend = () => {
+        if (myGen !== recGen) return;
+        if (mode === 'command' && !committing) {
+          const snap = [sessionFinal, sessionInterim].filter(Boolean).join(' ').trim();
+          if (snap) committedText = [committedText, snap].filter(Boolean).join(' ').trim();
+          sessionFinal = ''; sessionInterim = '';
+          setTimeout(() => { if (myGen === recGen && mode === 'command' && !committing) { const nr = new SpeechRec(); nr.lang = activeLang; nr.interimResults = true; nr.continuous = true; nr.onstart = r.onstart; nr.onresult = r.onresult; nr.onerror = r.onerror; nr.onend = r.onend; rec = nr; try { nr.start(); } catch (e) {} } }, 40);
+          return;
+        }
+        if (mode === 'one_breath' && oneBreathEnabled) setTimeout(() => { if (myGen === recGen && mode === 'one_breath' && oneBreathEnabled) launchRecognition('one_breath'); }, 200);
+      };
+      try { r.start(); } catch (e) { setTimeout(() => { if (myGen === recGen) { try { r.start(); } catch (err) {} } }, 90); }
+    }
+    function stopAll() { recGen++; committing = false; mode = oneBreathEnabled ? 'one_breath' : 'idle'; if (rec) { try { rec.abort(); } catch (e) {} } committedText = ''; sessionFinal = ''; sessionInterim = ''; lastCleanedText = ''; barSil.style.width = '0%'; setUI('ready', 'Background Ready'); if (oneBreathEnabled) setTimeout(() => { if (mode === 'one_breath') launchRecognition('one_breath'); }, 180); }
+    function applyOneBreath(en) { oneBreathEnabled = !!en; btnOneBreath.textContent = 'One-Breath: ' + (oneBreathEnabled ? 'ON' : 'OFF'); if (oneBreathEnabled && mode === 'idle') launchRecognition('one_breath'); else if (!oneBreathEnabled && mode === 'one_breath') stopAll(); }
+    function connectWS() {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      ws = new WebSocket(`${proto}://${location.host}/ws/stt`);
+      ws.onopen = () => { reconnectDelay = 150; setUI('ready', 'Background Ready'); sendWS({ type: 'hello', engine: 'web_speech_v5' }); ensureMicAnalyser(); };
+      ws.onmessage = (ev) => { try { const msg = JSON.parse(ev.data); if (msg.cmd === 'reload') { location.reload(); return; } if (msg.cmd === 'start') { if (msg.lang) activeLang = msg.lang; if (msg.silence_ms) silenceMs = Number(msg.silence_ms) || 1800; launchRecognition('command'); } else if (msg.cmd === 'stop') stopAll(); else if (msg.cmd === 'config') { if (msg.silence_ms) silenceMs = Number(msg.silence_ms) || 1800; if (typeof msg.one_breath === 'boolean') applyOneBreath(msg.one_breath); } } catch (e) {} };
+      ws.onclose = () => { setUI('disconnected', 'Reconnecting...'); setTimeout(connectWS, reconnectDelay); reconnectDelay = Math.min(1000, reconnectDelay * 1.5); };
+    }
+    btnListen.onclick = () => { if (mode === 'command') commitCurrentUtterance(); else launchRecognition('command'); };
+    btnOneBreath.onclick = () => { applyOneBreath(!oneBreathEnabled); sendWS({ type: 'one_breath_changed', enabled: oneBreathEnabled }); };
+    connectWS();
+  </script>
+</body>
+</html>
+
