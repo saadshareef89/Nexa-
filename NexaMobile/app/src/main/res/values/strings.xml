@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Nexa</string>
+    <string name="accessibility_service_description">Nexa Accessibility Service allows hands-free screen reading, tapping, typing, WhatsApp auto-send, and YouTube ad-skipping.</string>
+</resources>
